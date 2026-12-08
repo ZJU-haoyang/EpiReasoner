@@ -1,7 +1,7 @@
 import numpy as np
 from PIL import Image
 import torch
-from PyQt5.QtWidgets import QMessageBox, QProgressDialog, QFileDialog
+from ui.localized_widgets import QMessageBox, QProgressDialog, QFileDialog
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QCoreApplication
 import json
 import os
@@ -241,6 +241,8 @@ class FOVManager:
         self.multi_prompts = ["stoma", "pavement-cell", "area"]  # 默认的多提示
         self.merged_multi_results = {}  # 合并后的多提示结果
         self.comprehensive_report = None  # 综合表型报告
+        self.merged_single_result = None
+        self.merged_single_prompt = ''
     def save_fov_prompt(self, prompt_text):
         """保存 FOV 提示词并更新界面标签"""
         self.current_fov_prompt = prompt_text.strip()
@@ -473,7 +475,7 @@ class FOVManager:
             return
         
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
         
         # 获取分块参数
@@ -485,6 +487,17 @@ class FOVManager:
         # 保存原始图像
         self.original_image = self.parent.current_image
         self.original_array = self.parent.current_image_array
+        self.original_source_path = (self.parent.image_paths[self.parent.current_image_index]
+                                     if self.parent.image_paths else '')
+        self.tile_results = {}
+        self.tile_multi_results = {}
+        self.merged_multi_results = {}
+        self.merged_single_result = None
+        self.parent.fov_merged_results = None
+        if hasattr(self.parent, 'segmentation_manager'):
+            self.parent.segmentation_manager.fov_merged_results = None
+        if hasattr(self, 'project_dir'):
+            del self.project_dir
         
         # 计算自适应分块
         self.tiles = self.calculate_adaptive_tiles(tile_width, tile_height, overlap_x, overlap_y)
@@ -661,6 +674,13 @@ class FOVManager:
         self.tile_results = {}
         self.tile_multi_results = {}
         self.is_processing = False
+        self.merged_multi_results = {}
+        self.merged_single_result = None
+        self.parent.fov_merged_results = None
+        if hasattr(self.parent, 'segmentation_manager'):
+            self.parent.segmentation_manager.fov_merged_results = None
+        if hasattr(self, 'project_dir'):
+            del self.project_dir
         
         # 重置导航按钮
         self.parent.prev_tile_btn.setEnabled(False)
@@ -1498,6 +1518,7 @@ class FOVManager:
         self.progress_dialog.show()
         
         self.tile_results = {}
+        self.processed_single_prompt = prompt
         
         # 5. 循环处理
         for i, tile in enumerate(self.tiles):
@@ -1983,6 +2004,9 @@ class FOVManager:
             self.parent.instance_masks = merged_masks
             self.parent.instance_boxes = merged_boxes
             self.parent.instance_confidences = merged_scores
+
+            self.merged_single_result = {'masks': merged_masks, 'boxes': merged_boxes, 'scores': merged_scores}
+            self.merged_single_prompt = getattr(self, 'processed_single_prompt', self.current_fov_prompt)
             
             # === 第六步：更新显示与保存 ===
             self.parent.current_image = self.original_image
@@ -2036,6 +2060,112 @@ class FOVManager:
             traceback.print_exc()
             QMessageBox.critical(self.parent, "Error", f"Merge failed: {str(e)}")
             
+    def _multi_result_fragments(self, result):
+        """Convert a tile's in-memory masks to the existing global fragment contract."""
+        tile_index = result['tile_index']
+        position = result['tile_position']
+        tx, ty, xe, ye = position
+        grouped = {}
+        for prompt, data in result.get('results', {}).items():
+            fragments = []
+            scores = data.get('scores', data.get('confidences', []))
+            for index, raw_mask in enumerate(data.get('masks', [])):
+                raw_mask = np.asarray(raw_mask).squeeze()
+                cutoff = 127 if np.issubdtype(raw_mask.dtype, np.integer) and raw_mask.max(initial=0) > 1 else 0.5
+                mask = raw_mask > cutoff
+                if mask.ndim != 2 or not mask.any():
+                    continue
+                x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+                cut = self._detect_cut_segments(mask)
+                cuts = {side: [(int(a + (ty if side in ('left', 'right') else tx)),
+                                 int(b + (ty if side in ('left', 'right') else tx)))
+                                for a, b in segments] for side, segments in cut.items()}
+                bbox = [int(tx+x), int(ty+y), int(tx+x+w-1), int(ty+y+h-1)]
+                fragments.append({'id': tile_index*1000000 + index, 'mask': mask,
+                                  'bbox': bbox, 'center': [tx+x+w/2, ty+y+h/2],
+                                  'area': int(mask.sum()), 'score': float(scores[index]) if index < len(scores) else 1.,
+                                  'cut_segments': cuts, 'tile_index': tile_index,
+                                  'fragment_index': index, 'tile_position': position,
+                                  'is_edge_fragment': self._is_edge_fragment(
+                                      bbox[0], bbox[2], bbox[1], bbox[3], tx, xe, ty, ye)})
+            grouped[prompt] = fragments
+        return grouped
+
+    def merge_tile_multi_results_with_edge_healing(self):
+        """Complete the existing multi-prompt FOV action, preserving category identity.
+
+        Prefer live tiles over their disk cache. Commit results only after every
+        category has merged, so cancellation cannot expose partially merged data.
+        """
+        if self.original_array is None:
+            raise ValueError('Please generate tiles from the original image first.')
+        img_h, img_w = self.original_array.shape[:2]
+        indices = set(self.tile_multi_results)
+        if hasattr(self, 'project_dir'):
+            for path in self.project_dir.glob('tile_*_multi_data.npz'):
+                match = re.fullmatch(r'tile_(\d+)_multi_data\.npz', path.name)
+                if match:
+                    indices.add(int(match.group(1))-1)
+        if not indices:
+            raise ValueError('No multi-prompt tile results to merge.')
+        progress = QProgressDialog('Collecting multi-prompt fragments...', 'Cancel', 0, 100, self.parent)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        try:
+            grouped = {}
+            for index in sorted(indices):
+                if progress.wasCanceled():
+                    return None
+                if index in self.tile_multi_results:
+                    tile_groups = self._multi_result_fragments(self.tile_multi_results[index])
+                else:
+                    tile_groups = self.load_tile_multi_for_merging(index) or {}
+                    # Empty detections are recorded in the companion metadata, not the NPZ.
+                    info_path = self.project_dir / f'tile_{index + 1:03d}_multi_info.json'
+                    if info_path.exists():
+                        with info_path.open(encoding='utf-8') as stream:
+                            for prompt in json.load(stream).get('prompts', []):
+                                tile_groups.setdefault(prompt, [])
+                for prompt, fragments in tile_groups.items():
+                    grouped.setdefault(prompt, []).extend(fragments)
+            merged = {}
+            for step, (prompt, fragments) in enumerate(grouped.items()):
+                progress.setValue(10 + int(step*75/max(1, len(grouped))))
+                progress.setLabelText(f'Merging {prompt}: {len(fragments)} fragments...')
+                QCoreApplication.processEvents()
+                if progress.wasCanceled():
+                    return None
+                cells = self._merge_cells_efficiently_safe(fragments, img_h, img_w) if fragments else []
+                if fragments and not cells:
+                    raise RuntimeError(f'Merging {prompt} failed; previous results were preserved.')
+                masks, boxes, scores = [], [], []
+                for cell in cells:
+                    mask = cell['mask']
+                    if cell.get('sparse', False):
+                        dense = np.zeros((img_h, img_w), dtype=bool)
+                        dense[mask[:, 0].astype(int), mask[:, 1].astype(int)] = True
+                        mask = dense
+                    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
+                    masks.append(mask.astype(bool, copy=False))
+                    boxes.append([x, y, x+w, y+h])
+                    scores.append(float(cell.get('score', 1.)))
+                merged[prompt] = {'masks': masks, 'boxes': boxes, 'scores': scores,
+                                  'confidences': scores, 'instance_count': len(masks)}
+            if progress.wasCanceled():
+                return None
+            if hasattr(self, 'project_dir'):
+                np.savez_compressed(self.project_dir / 'fov_merged_results.npz', data=np.array(merged, dtype=object))
+            self.merged_multi_results = merged
+            mapping = {'stoma': 'stomata', 'pavement-cell': 'pavement', 'area': 'aperture'}
+            self.parent.fov_merged_results = {mapping[k]: v for k, v in merged.items() if k in mapping}
+            self.phenotype_calculator = PhenotypeCalculator(self.parent.scale_factor)
+            self.calculate_comprehensive_phenotype_multi()
+            progress.setValue(100)
+            return merged
+        finally:
+            progress.close()
+
     def load_merged_multi_results_from_disk(self):
         """从磁盘加载合并结果到内存"""
         if not hasattr(self, 'project_dir') or not self.project_dir:
@@ -2353,6 +2483,7 @@ class FOVManager:
     
     def calculate_comprehensive_phenotype_multi(self):
         """计算多提示的综合表型"""
+        if hasattr(self.parent,'review_manager'):self.parent.review_manager.ensure_fov()
         try:
             stoma_masks = self.merged_multi_results.get("stoma", {}).get("masks", [])
             pavement_masks = self.merged_multi_results.get("pavement-cell", {}).get("masks", [])

@@ -85,20 +85,39 @@ class PhenotypeCalculator:
         """
         results = []
         centroids = [] # 用于空间分析 [x, y]
+        from core.analysis_policy import context_of, eligible
+        from core.mask_cleanup import binary_mask as normalize_mask
+        from core.measurement_registry import measure_mask, MEASUREMENT_VERSION
+        context = context_of(masks)
+        if context is not None and context.scale_factor != self.scale_factor:
+            calculator=PhenotypeCalculator(context.scale_factor)
+            calculator.check_cancel=getattr(self,'check_cancel',lambda:False)
+            return calculator.calculate_basic_properties(masks,boxes,confidences)
         
         if len(masks) == 0:
-            return pd.DataFrame()
+            empty=pd.DataFrame()
+            if context is not None:empty.attrs.update(effective_area_um2=context.area_um2,scale_factor=context.scale_factor,shape_rule=context.shape_rule,count_rule=context.count_rule,measurement_version=MEASUREMENT_VERSION)
+            return empty
 
         # 1. 逐实例计算形态学特征
         for i, mask in enumerate(masks):
+            if getattr(self,'check_cancel',lambda:False)():raise InterruptedError('Superseded measurement task.')
             # 处理 Tensor 或 Numpy
             if hasattr(mask, 'cpu'): 
                 mask = mask.cpu().numpy()
             
             # 确保是二值掩码
-            binary_mask = mask > 0.5
+            binary_mask = normalize_mask(mask).astype(bool)
             if not binary_mask.any():
                 continue
+            score=float(confidences[i]) if confidences is not None and i<len(confidences) else 1.
+            if context is not None and (not np.isfinite(score) or score<getattr(context,'confidence_threshold',0.)):
+                continue
+            include_shape, include_count, inclusion_reason = eligible(binary_mask,context,i+1)
+            if not include_shape and not include_count:
+                continue
+            self._geometry_mask = binary_mask
+            self._geometry_values = measure_mask(binary_mask,self.scale_factor)
             
             # --- A. 基础几何 (Basic Geometry) ---
             area_px = np.sum(binary_mask)
@@ -280,29 +299,42 @@ class PhenotypeCalculator:
                 'gs_capacity_mol_s': gs_capacity_mol_s,
                 'confidence': confidences[i] if confidences is not None and i < len(confidences) else 1.0
             }
+            instance_data.update(self._geometry_values)
+            if context is not None:
+                if not include_shape:
+                    for key in instance_data:
+                        if key not in ('instance_id','center_x','center_y','confidence','area_px'):
+                            instance_data[key] = np.nan
+                instance_data.update(include_shape=include_shape,include_count=include_count,
+                    inclusion_reason=inclusion_reason,measurement_version=MEASUREMENT_VERSION)
             results.append(instance_data)
 
         # 2. 空间分布分析 (Population Level)
         df = pd.DataFrame(results)
-        if not df.empty and len(df) > 3:
-            img_shape = masks[0].shape if hasattr(masks[0], 'shape') else (1024, 1024)
-            
-            # Voronoi Analysis (Entropy & Areas)
-            voronoi_metrics = self._analyze_spatial_voronoi(centroids, img_shape)
-            if voronoi_metrics['areas'] is not None:
-                df['voronoi_area_um2'] = voronoi_metrics['areas']
-                # [Fixed] 将群体熵值赋予每一个个体，以便 GUI 标签读取
-                df['voronoi_entropy'] = voronoi_metrics['entropy'] 
-            else:
-                df['voronoi_area_um2'] = np.nan
-                df['voronoi_entropy'] = np.nan
-            
-            # [New P1] Ripley’s K + PCF
-            spatial_metrics = self._analyze_spatial_ripley_pcf(centroids, img_shape)
-            df['ripley_L_max'] = spatial_metrics['ripley_L_max']  # 群体指标重复赋值
-            df['pcf_g_max'] = spatial_metrics['pcf_g_max']
-            df['csr_deviation'] = spatial_metrics['csr_deviation']
+        population=df[df['include_count']] if 'include_count' in df else df
+        if not population.empty and len(population)>3:
+            img_shape=tuple(context.shape) if context is not None else np.asarray(masks[0]).shape[-2:]
+            points=population[['center_x','center_y']].values
+            voronoi=self._analyze_spatial_voronoi(points,img_shape)
+            df['voronoi_area_um2']=np.nan;df['voronoi_entropy']=np.nan
+            if voronoi['areas'] is not None:
+                df.loc[population.index,'voronoi_area_um2']=voronoi['areas']
+                df.loc[population.index,'voronoi_entropy']=voronoi['entropy']
+            spatial=self._analyze_spatial_ripley_pcf(points,img_shape)
+            for key in ('ripley_L_max','pcf_g_max','csr_deviation'):
+                df[key]=np.nan;df.loc[population.index,key]=spatial[key]
 
+        if context is not None:
+            df.attrs.update(effective_area_um2=context.area_um2,scale_factor=context.scale_factor,
+                            shape_rule=context.shape_rule,count_rule=context.count_rule,measurement_version=MEASUREMENT_VERSION)
+            # Rectangular-window spatial estimators are not valid for an irregular ROI.
+            if context.roi is not None:
+                for key in ('voronoi_area_um2','voronoi_entropy','ripley_L_max','pcf_g_max','csr_deviation'):
+                    if key in df:df[key]=np.nan
+                df.attrs['spatial_note']='Rectangular-window statistics unavailable for a custom ROI.'
+            if 'include_count' in df:
+                for key in ('voronoi_area_um2','voronoi_entropy','ripley_L_max','pcf_g_max','csr_deviation'):
+                    if key in df:df.loc[~df['include_count'],key]=np.nan
         return df
 
     # ==================== 扩展的可见性图分析 ====================
@@ -473,6 +505,7 @@ class PhenotypeCalculator:
                 v1 = p2 - p1
                 v2 = p3 - p2
                 angle = np.arctan2(v2[1], v2[0]) - np.arctan2(v1[1], v1[0])
+                angle = (angle + np.pi) % (2*np.pi) - np.pi
                 curvatures.append(np.abs(angle))
             
             curv_series = pd.Series(curvatures)
@@ -598,7 +631,7 @@ class PhenotypeCalculator:
                 pos = np.array(lobe_positions)
                 dists = distance_matrix(pos, pos)
                 np.fill_diagonal(dists, np.inf)
-                inv_dists = 1 / dists
+                inv_dists = np.divide(1.,dists,out=np.zeros_like(dists),where=dists>0)
                 autocorr = np.mean(inv_dists) / np.mean(1 / np.arange(1, len(pos) + 1))  # 归一化
             else:
                 autocorr = np.nan
@@ -617,13 +650,14 @@ class PhenotypeCalculator:
     def _analyze_spatial_ripley_pcf(self, points, shape, num_r=20):
         """Ripley’s K, L(r) 和 PCF g(r) 计算 [cite: Ripley, 1977]"""
         if len(points) < 10:
-            return {'ripley_L_max': 0, 'pcf_g_max': 1, 'csr_deviation': 0}
+            return {'ripley_L_max': np.nan, 'pcf_g_max': np.nan, 'csr_deviation': np.nan}
         
         try:
             points_um = np.array(points) * self.pixel_ratio
             area_um2 = shape[0] * shape[1] * self.pixel_area_ratio
             n = len(points_um)
             max_dist = min(shape) * self.pixel_ratio / 2  # 合理半径
+            if max_dist<=1:return {'ripley_L_max':np.nan,'pcf_g_max':np.nan,'csr_deviation':np.nan}
             radii = np.linspace(1, max_dist, num_r)
             
             # Ripley’s K
@@ -648,86 +682,35 @@ class PhenotypeCalculator:
             
             return {'ripley_L_max': ripley_L_max, 'pcf_g_max': pcf_g_max, 'csr_deviation': csr_dev}
         except:
-            return {'ripley_L_max': 0, 'pcf_g_max': 1, 'csr_deviation': 0}
+            return {'ripley_L_max': np.nan, 'pcf_g_max': np.nan, 'csr_deviation': np.nan}
 
     # ==================== 几何计算辅助方法 (Optimized) ====================
 
     def _calculate_feret_diameter_px(self, binary_mask):
-        """计算 Feret 直径 (最大卡尺距离)"""
-        try:
-            y_idxs, x_idxs = np.where(binary_mask)
-            if len(x_idxs) == 0: return 0
-            
-            # 使用凸包加速
-            points = np.column_stack((x_idxs, y_idxs))
-            if len(points) < 3: return 0
-            
-            hull = morphology.convex_hull_image(binary_mask)
-            y_hull, x_hull = np.where(hull)
-            hull_points = np.column_stack((x_hull, y_hull))
-            
-            # 降采样以提高速度 (只取轮廓上的点计算最大距离)
-            if len(hull_points) > 200: 
-                indices = np.linspace(0, len(hull_points)-1, 200, dtype=int)
-                hull_points = hull_points[indices]
+        return self._measure_geometry(binary_mask)["feret_diameter_um"] * self.scale_factor
 
-            dists = distance_matrix(hull_points, hull_points)
-            return np.max(dists)
-        except:
-            return 0
+    def _measure_geometry(self, binary_mask):
+        from core.measurement_registry import measure_mask
+        if getattr(self, '_geometry_mask', None) is not binary_mask:
+            self._geometry_mask = binary_mask
+            self._geometry_values = measure_mask(binary_mask, self.scale_factor)
+        return self._geometry_values
 
     def _calculate_perimeter_robust(self, binary_mask):
-        """Robust perimeter calculation"""
-        if cv2 is not None:
-            contours, _ = cv2.findContours(binary_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if contours:
-                return cv2.arcLength(max(contours, key=len), True)
-        eroded = ndimage.binary_erosion(binary_mask)
-        perimeter = np.logical_xor(binary_mask, eroded)
-        return np.sum(perimeter)
+        return self._measure_geometry(binary_mask)["perimeter_um"] * self.scale_factor
 
     def _calculate_principal_axes_pca(self, binary_mask):
-        y_indices, x_indices = np.where(binary_mask)
-        if len(x_indices) < 3: return 0, 0, 0
-        coords = np.column_stack((x_indices, y_indices))
-        try:
-            cov = np.cov(coords.T)
-            eigenvalues, eigenvectors = np.linalg.eigh(cov)
-        except np.linalg.LinAlgError:
-            return 0, 0, 0
-        eigenvalues = np.maximum(eigenvalues, 0)
-        major_len = 4 * np.sqrt(eigenvalues[1])
-        minor_len = 4 * np.sqrt(eigenvalues[0])
-        v_major = eigenvectors[:, 1]
-        angle = np.degrees(np.arctan2(v_major[1], v_major[0]))
-        return major_len, minor_len, angle
+        values = self._measure_geometry(binary_mask)
+        return values["major_axis_um"] * self.scale_factor, values["minor_axis_um"] * self.scale_factor, values["pca_angle"]
 
     def _calculate_solidity(self, binary_mask):
-        try:
-            convex_hull = morphology.convex_hull_image(binary_mask)
-            convex_area = np.sum(convex_hull)
-            return np.sum(binary_mask) / convex_area if convex_area > 0 else 0
-        except: return 0
+        return self._measure_geometry(binary_mask)["solidity"]
 
     def _calculate_convexity(self, binary_mask):
-        try:
-            perimeter = self._calculate_perimeter_robust(binary_mask)
-            convex_hull = morphology.convex_hull_image(binary_mask)
-            convex_perimeter = self._calculate_perimeter_robust(convex_hull)
-            return convex_perimeter / perimeter if perimeter > 0 else 0
-        except: return 0
+        return self._measure_geometry(binary_mask)["convexity"]
 
     def _calculate_rectangularity(self, binary_mask, area_px):
-        if cv2 is None: return 0
-        try:
-            contours, _ = cv2.findContours(binary_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if not contours: return 0
-            cnt = max(contours, key=len)
-            rect = cv2.minAreaRect(cnt)
-            (x, y), (w, h), angle = rect
-            rect_area = w * h
-            return area_px / rect_area if rect_area > 0 else 0
-        except: return 0
+        return self._measure_geometry(binary_mask)["rectangularity"]
 
     def _calculate_inscribed_circle_radius(self, binary_mask):
         try:
@@ -837,8 +820,10 @@ class PhenotypeCalculator:
 
     def calculate_stomatal_indices(self, stoma_df, pavement_cell_df, image_area_um2=0):
         results = {}
-        n_stoma = len(stoma_df)
-        n_pavement = len(pavement_cell_df)
+        from core.analysis_policy import count_instances
+        image_area_um2=stoma_df.attrs.get('effective_area_um2',pavement_cell_df.attrs.get('effective_area_um2',image_area_um2))
+        n_stoma = count_instances(stoma_df)
+        n_pavement = count_instances(pavement_cell_df)
         
         results['stomatal_count'] = n_stoma
         results['pavement_cell_count'] = n_pavement
@@ -895,15 +880,17 @@ class PhenotypeCalculator:
             })
 
         if n_stoma > 1 and 'center_x' in stoma_df.columns:
+            count_df=stoma_df[stoma_df['include_count']] if 'include_count' in stoma_df else stoma_df
             results['stomatal_distribution_uniformity'] = self.calculate_distribution_uniformity(
-                stoma_df[['center_x', 'center_y']].values
+                count_df[['center_x', 'center_y']].values
             )
             
         return results
         
     def calculate_stomatal_aperture_indices(self, aperture_df, stoma_df):
         results = {}
-        n_apertures = len(aperture_df)
+        from core.analysis_policy import count_instances
+        n_apertures = count_instances(aperture_df)
         results['aperture_count'] = n_apertures
         if n_apertures > 0:
             results['aperture_area_mean_um2'] = aperture_df['area_um2'].mean()
@@ -941,17 +928,23 @@ class PhenotypeCalculator:
 
     def generate_comprehensive_report(self, stoma_df, pavement_df, aperture_df=None, 
                                      image_area_um2=0, image_name="", image_path=""):
+        from core.analysis_policy import count_instances
+        from core.measurement_registry import MEASUREMENT_VERSION
+        image_area_um2=stoma_df.attrs.get('effective_area_um2',pavement_df.attrs.get('effective_area_um2',image_area_um2))
         report = {
             'image_info': {
                 'image_name': image_name,
                 'image_path': image_path,
                 'image_area_um2': image_area_um2,
-                'scale_factor_px_per_um': self.scale_factor
+                'scale_factor_px_per_um': stoma_df.attrs.get('scale_factor',self.scale_factor),
+                'measurement_version': MEASUREMENT_VERSION,
+                'shape_rule': stoma_df.attrs.get('shape_rule','legacy_all'),
+                'count_rule': stoma_df.attrs.get('count_rule','legacy_all')
             },
             'basic_counts': {
-                'stomatal_count': len(stoma_df),
-                'pavement_cell_count': len(pavement_df),
-                'aperture_count': len(aperture_df) if aperture_df is not None else 0
+                'stomatal_count': count_instances(stoma_df),
+                'pavement_cell_count': count_instances(pavement_df),
+                'aperture_count': count_instances(aperture_df)
             },
             'composite_indices': self.calculate_stomatal_indices(stoma_df, pavement_df, image_area_um2)
         }
@@ -966,6 +959,8 @@ class PhenotypeCalculator:
             output_path = os.path.splitext(output_path)[0] + '.xlsx'
         try:
             with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+                from core.measurement_registry import metric_definitions
+                pd.DataFrame(metric_definitions().values()).to_excel(writer,sheet_name='Measurement_Definitions',index=False)
                 if not stoma_df.empty:
                     stoma_df.to_excel(writer, sheet_name='Stomata', index=False)
                 if not pavement_cell_df.empty:

@@ -2,7 +2,7 @@
 import os
 import numpy as np
 from PIL import Image
-from PyQt5.QtWidgets import QMessageBox, QFileDialog, QProgressDialog
+from ui.localized_widgets import QMessageBox, QFileDialog, QProgressDialog
 from PyQt5.QtCore import QCoreApplication, Qt
 from ui.widegets import ImageProcessor, BatchProcessor, ImageNavigationProcessor, MultiPromptProcessor, BatchMultiPromptProcessor, BatchComprehensiveExportProcessor
 import torch
@@ -59,7 +59,7 @@ class SegmentationManager:
         self.fov_comprehensive_report = None
 
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
         file_path, _ = QFileDialog.getOpenFileName(
             self.parent, "Select Image", 
@@ -69,6 +69,13 @@ class SegmentationManager:
             try:
                 self.parent.set_loading(True, "Processing image...")
                 image = Image.open(file_path).convert("RGB")
+                # A new sample must not inherit merged categories from its predecessor.
+                fov = getattr(self.parent, 'fov_manager', None)
+                if fov is not None:
+                    fov.clear_tile_preview()
+                    fov.original_image = None
+                    fov.original_array = None
+                    self.fov_merged_results = None
                 self.parent.current_image = image
                 self.parent.current_image_array = np.array(image)
                 self.parent.state = self.parent.sam3_manager.processor.set_image(image)
@@ -119,7 +126,7 @@ class SegmentationManager:
     # ==================== 上传文件夹方法 ====================
     def on_upload_folder(self):
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
         
         folder_path = QFileDialog.getExistingDirectory(
@@ -147,6 +154,9 @@ class SegmentationManager:
                 self.parent.current_image_index = 0
                 self.parent.batch_mode = True
                 self.parent.batch_results = []
+                self.reset_multi_prompt_results()
+                self.batch_multi_results = None
+                self.batch_comprehensive_reports = []
 
                 # 启用导航控件
                 if hasattr(self.parent, 'jump_spinbox'):
@@ -181,6 +191,13 @@ class SegmentationManager:
     def load_image_by_index(self, index):
         if index < 0 or index >= len(self.parent.image_paths):
             return
+        review=getattr(self.parent,'review_manager',None)
+        if review is not None:
+            key=review.key_for(self.parent.image_paths[index])
+            if key in review.frames:
+                review.publish(key,activate=True,mark_dirty=False)
+                from ui.main_window import update_navigation_info
+                update_navigation_info(self.parent);self.parent.resize_figure();return
         
         try:
             self.parent.set_loading(True, f"Loading image {index+1}/{len(self.parent.image_paths)}...")
@@ -399,7 +416,7 @@ class SegmentationManager:
             'show_boxes': self.parent.show_boxes_checkbox.isChecked() if hasattr(self.parent, 'show_boxes_checkbox') else False,
             'label_mode': self.parent.show_labels_combo.currentIndex() if hasattr(self.parent, 'show_labels_combo') else 2,
             'font_size': self.parent.label_font_size,
-            'explain_mode': self.parent.explain_metric_combo.currentText() if hasattr(self.parent, 'explain_metric_combo') else "None",
+            'explain_mode': self.parent.explain_metric_combo.sourceCurrentText() if hasattr(self.parent, 'explain_metric_combo') else "None",
             'confidence_threshold': self.parent.confidence_slider.value() / 100.0,
             'scale_factor': self.parent.scale_factor
         }
@@ -477,11 +494,37 @@ class SegmentationManager:
         QMessageBox.critical(self.parent, "Error", f"Batch processing failed:\n{error_msg}")
 
     # ==================== 文本提示分割方法 ====================
+    def _remember_category_result(self, prompt):
+        """Keep each explicit text-prompt class, including successful zero detections."""
+        mapping = {'stoma': 'stomata_results', 'pavement-cell': 'pavement_cell_results',
+                   'area': 'aperture_results'}
+        prompt = prompt.lower().strip()
+        if prompt not in mapping:
+            return
+        data = {'masks': list(self.parent.instance_masks),
+                'boxes': list(self.parent.instance_boxes),
+                'confidences': list(self.parent.instance_confidences)}
+        setattr(self, mapping[prompt], data)
+        from core.mask_cleanup import PREFIXES
+        prefix=PREFIXES[prompt]
+        for field in ('masks','boxes','confidences'):setattr(self.parent,prefix+'_'+field,data[field])
+        if getattr(self.parent,'_review_display_kind','')=='fov' and self.parent.current_image_array is self.parent.fov_manager.original_array:
+            self.parent.fov_manager.merged_multi_results[prompt]=data
+            return
+        if self.parent.batch_mode and self.parent.image_paths:
+            if self.batch_multi_results is None:
+                self.batch_multi_results = [{} for _ in self.parent.image_paths]
+            while len(self.batch_multi_results) < len(self.parent.image_paths):
+                self.batch_multi_results.append({})
+            if not isinstance(self.batch_multi_results[self.parent.current_image_index], dict):
+                self.batch_multi_results[self.parent.current_image_index] = {}
+            self.batch_multi_results[self.parent.current_image_index][prompt] = data
+
     def on_text_prompt(self):
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
-        if self.parent.state is None:
+        if not self.ensure_model_state():
             QMessageBox.warning(self.parent, "Warning", "Please upload an image first")
             return
         prompt = self.parent.text_input.text().strip()
@@ -529,14 +572,17 @@ class SegmentationManager:
             
             self.parent.update_display()
             self.parent.status_label.setText(f"✅ Text segmentation complete")
+            self._remember_category_result(prompt)
             self.save_current_to_batch_results()
             self.on_calc_phenotype()
+            self.parent.set_loading(False)
         except Exception as e:
             self.parent.set_loading(False)
             QMessageBox.critical(self.parent, "Error", f"Segmentation failed: {str(e)}")
     
     def save_current_to_batch_results(self):
         """将当前图片的分割结果保存到批量结果中"""
+        if getattr(self.parent,'_review_display_kind','')=='fov' and self.parent.current_image_array is self.parent.fov_manager.original_array:return
         if not self.parent.batch_mode or self.parent.current_image_index >= len(self.parent.image_paths):
             return
         
@@ -565,6 +611,21 @@ class SegmentationManager:
             'instance_centers': self.parent.instance_centers.copy() if hasattr(self.parent, 'instance_centers') else []
         }
         
+        # Keep reversible cleanup when navigation saves the active image again.
+        from core.mask_cleanup import valid_backup, mask_identity
+        candidates = [(vars(self.parent),'instance_masks','_mask_cleanup_instance')]
+        if existing_index >= 0:
+            old_row = self.parent.batch_results[existing_index]
+            candidates.append((old_row,'masks','_mask_cleanup'))
+            for key,value in old_row.items():
+                if key.startswith(('stomata_','pavement_','aperture_','_mask_cleanup_')):
+                    result_data[key] = value
+        for owner,key,meta in candidates:
+            backup = valid_backup(owner,key,meta)
+            if backup and mask_identity(backup['applied']) == mask_identity(result_data['masks']):
+                result_data['_mask_cleanup'] = backup
+                break
+
         if existing_index >= 0:
             # 更新现有结果
             self.parent.batch_results[existing_index] = result_data
@@ -575,9 +636,9 @@ class SegmentationManager:
     # ==================== 几何框分割方法 ====================
     def box_segment(self):
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
-        if self.parent.state is None:
+        if not self.ensure_model_state():
             QMessageBox.warning(self.parent, "Warning", "Please upload an image first")
             return
             
@@ -705,12 +766,16 @@ class SegmentationManager:
         [Scientific] 计算表型并生成可视化几何数据
         核心改进：将 PCA 统计数据反算为图像坐标系上的几何图形，实现所见即所得。
         """
+        if hasattr(self.parent,'review_manager'):
+            self.parent.review_manager.ensure_active()
         if len(self.parent.instance_masks) == 0:
             self.parent.phenotype_display.setText("No valid masks")
             return
         
         # 1. 调用计算器 (获取数据)
         try:
+            if self.phenotype_calculator.scale_factor != self.parent.scale_factor:
+                self.phenotype_calculator = PhenotypeCalculator(self.parent.scale_factor)
             self.current_phenotype_df = self.phenotype_calculator.calculate_basic_properties(
                 self.parent.instance_masks,
                 self.parent.instance_boxes,
@@ -727,46 +792,19 @@ class SegmentationManager:
             self.parent.phenotype_display.setText("Calculation yielded no results")
             return
 
-        # 2. 回填基础数据 (兼容性)
-        self.parent.instance_areas_um2 = self.current_phenotype_df['area_um2'].tolist()
-        self.parent.instance_centers = list(zip(
-            self.current_phenotype_df['center_x'], 
-            self.current_phenotype_df['center_y']
-        ))
-        self.parent.instance_indices = list(range(len(self.current_phenotype_df)))
-        
-        # 3. [可视化核心] 计算 PCA 主轴/次轴的绘图坐标
-        major_axes_coords = []
-        minor_axes_coords = []
-        
-        scale = self.parent.scale_factor # px/um
-        
-        for _, row in self.current_phenotype_df.iterrows():
-            cx, cy = row['center_x'], row['center_y']
-            
-            # 将微米转回像素用于绘图
-            major_len_px = row['major_axis_um'] * scale
-            minor_len_px = row['minor_axis_um'] * scale
-            angle_deg = row['pca_angle'] # PCA 计算出的物理角度
-            
-            # 将角度转换为弧度
-            theta = np.radians(angle_deg)
-            
-            # 计算主轴端点 (dx, dy)
-            dx_major = (major_len_px / 2) * np.cos(theta)
-            dy_major = (major_len_px / 2) * np.sin(theta)
-            
-            # 计算次轴端点 (垂直于主轴, theta + 90度)
-            dx_minor = (minor_len_px / 2) * np.cos(theta + np.pi/2)
-            dy_minor = (minor_len_px / 2) * np.sin(theta + np.pi/2)
-            
-            # 存储坐标 [(x1, y1), (x2, y2)]
-            major_axes_coords.append([(cx - dx_major, cy - dy_major), (cx + dx_major, cy + dy_major)])
-            minor_axes_coords.append([(cx - dx_minor, cy - dy_minor), (cx + dx_minor, cy + dy_minor)])
-            
-        self.parent.instance_major_axes = major_axes_coords
-        self.parent.instance_minor_axes = minor_axes_coords
-        
+        cleanup = getattr(self.parent, 'cleanup_manager', None)
+        audit = cleanup.session.active_audit() if cleanup else []
+        if audit:
+            # IDs are positional and remain stable: no instance is deleted by cleanup.
+            by_id = {row['instance_id']:row for row in audit}
+            self.current_phenotype_df['cleanup_status'] = [by_id.get(int(i),{}).get('status','')
+                for i in self.current_phenotype_df['instance_id']]
+            self.current_phenotype_df['cleanup_removed_pixels'] = [by_id.get(int(i),{}).get('removed_pixels',0)
+                for i in self.current_phenotype_df['instance_id']]
+
+        from core.measurement_registry import apply_dataframe_state
+        apply_dataframe_state(self.parent, self.current_phenotype_df)
+
         # 4. 更新界面显示
         self.update_phenotype_display()
         
@@ -784,7 +822,8 @@ class SegmentationManager:
         df = self.current_phenotype_df
         
         # 统计数据
-        total_count = len(df)
+        from core.analysis_policy import count_instances
+        total_count = count_instances(df)
         avg_area = df['area_um2'].mean()
         std_area = df['area_um2'].std()
         
@@ -841,25 +880,37 @@ class SegmentationManager:
 
     # ==================== 导出数据方法 (使用 Excel) ====================
     def on_export_data(self):
-        """导出当前分割结果 (使用 PhenotypeCalculator 的 Excel 导出)"""
-        if self.current_phenotype_df is None and (not self.parent.batch_mode or not self.parent.batch_results):
+        """Export current measurements or per-image policy-aware batch rows."""
+        export_rows=self.parent.batch_results
+        review=getattr(self.parent,'review_manager',None)
+        if review is not None and self.parent.batch_mode:
+            try:
+                export_rows=[]
+                for key in review.prepare_batch():
+                    frame=review.frames[key]
+                    for category in frame.layers:
+                        export_rows.append(dict(frame.to_result(category),image_name=frame.name,image_path=frame.source,prompt=category))
+            except (OSError,ValueError) as error:
+                QMessageBox.warning(self.parent,'Export Data',str(error));return
+        if self.current_phenotype_df is None and not export_rows:
             QMessageBox.warning(self.parent, "Warning", "No data to export. Please calculate phenotype first.")
             return
         
-        default_name = "phenotype_analysis.xlsx"
+        batch_export=self.parent.batch_mode and bool(export_rows)
+        default_name = "phenotype_analysis.csv" if batch_export else "phenotype_analysis.xlsx"
         file_path, _ = QFileDialog.getSaveFileName(
             self.parent, "Export Data", 
             default_name, 
-            "Excel Files (*.xlsx);;All Files (*.*)"
+            "CSV Files (*.csv)" if batch_export else "Excel Files (*.xlsx)"
         )
         
         if file_path:
             try:
                 # 批量导出逻辑
-                if self.parent.batch_mode and self.parent.batch_results:
+                if batch_export:
                     from ui.widegets import BatchExportProcessor
                     self.export_processor = BatchExportProcessor(
-                        self.parent.batch_results,
+                        export_rows,
                         self.parent.scale_factor,
                         file_path
                     )
@@ -875,11 +926,12 @@ class SegmentationManager:
                 
                 # 单图导出逻辑 (完全替换)
                 elif self.current_phenotype_df is not None:
+                    from core.analysis_policy import count_instances
                     img_name = os.path.basename(self.parent.image_paths[self.parent.current_image_index]) if self.parent.image_paths else "image"
                     report = {
                         "Image": img_name,
                         "Prompt": self.parent.current_prompt,
-                        "Count": len(self.current_phenotype_df),
+                        "Count": count_instances(self.current_phenotype_df),
                         "Scale": self.parent.scale_factor
                     }
                     
@@ -956,6 +1008,7 @@ class SegmentationManager:
 
     # ==================== 置信度变化方法 ====================
     def on_confidence_change(self, value):
+        if hasattr(self.parent,'review_manager'):self.parent.review_manager.ensure_active()
         confidence = value / 100.0
         self.parent.confidence_label.setText(f"📊 Confidence Threshold: {confidence:.2f}")
         # 当置信度阈值改变时，直接更新显示，因为中间状态已经保存
@@ -1262,9 +1315,9 @@ class SegmentationManager:
     # ==================== 多提示分割方法 ====================
     def on_multi_prompt_segmentation(self):
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
-        if self.parent.state is None:
+        if not self.ensure_model_state():
             QMessageBox.warning(self.parent, "Warning", "Please upload an image first")
             return
         
@@ -1305,6 +1358,20 @@ class SegmentationManager:
         self.stomata_results = results.get("stoma", {})
         self.pavement_cell_results = results.get("pavement-cell", {})
         self.aperture_results = results.get("area", {})
+        from core.mask_cleanup import PREFIXES
+        for category,prefix in PREFIXES.items():
+            data=results.get(category,{})
+            for field in ('masks','boxes','confidences'):setattr(self.parent,prefix+'_'+field,data.get(field,[]))
+            self.parent.__dict__.pop('_mask_cleanup_'+prefix,None)
+        self.parent.current_prompt='stoma'
+        self.parent.instance_masks=self.stomata_results.get('masks',[])
+        self.parent.instance_boxes=self.stomata_results.get('boxes',[])
+        self.parent.instance_confidences=self.stomata_results.get('confidences',[])
+        if getattr(self.parent,'_review_display_kind','')=='fov' and self.parent.current_image_array is self.parent.fov_manager.original_array:
+            self.parent.fov_manager.merged_multi_results=results
+        elif self.parent.batch_mode:
+            if self.batch_multi_results is None:self.batch_multi_results=[{} for _ in self.parent.image_paths]
+            self.batch_multi_results[self.parent.current_image_index]=results
         
         self.calculate_comprehensive_phenotype()
         
@@ -1326,6 +1393,7 @@ class SegmentationManager:
         """
         计算综合表型，并保存各模式的 DataFrame 供后续切换显示使用
         """
+        if hasattr(self.parent,'review_manager'):self.parent.review_manager.ensure_active()
         try:
             # 获取原始数据
             stoma_masks = self.stomata_results.get("masks", [])
@@ -1376,51 +1444,16 @@ class SegmentationManager:
             traceback.print_exc()
 
     def _update_state_from_df(self, df):
-        """
-        [辅助函数] 根据选定的 DataFrame 更新当前的表型状态
-        这确保了 Metric Overlay 和 轴线绘制 (Ellipses) 能正确显示
-        """
-        if df is None or df.empty:
-            self.current_phenotype_df = None
-            self.parent.instance_major_axes = []
-            self.parent.instance_minor_axes = []
-            return
-
-        # 1. 更新当前活跃的 DataFrame
+        from core.measurement_registry import apply_dataframe_state
         self.current_phenotype_df = df
-        
-        # 2. 更新父窗口的基础数据
-        self.parent.instance_areas_um2 = df['area_um2'].tolist()
-        self.parent.instance_centers = list(zip(df['center_x'], df['center_y']))
-        self.parent.instance_indices = list(range(len(df)))
+        apply_dataframe_state(self.parent, df)
 
-        # 3. 重新生成轴线绘图坐标 (用于在画布上画椭圆/线)
-        # 这段逻辑从 on_calc_phenotype 复用
-        major_axes_coords = []
-        minor_axes_coords = []
-        scale = self.parent.scale_factor
-
-        for _, row in df.iterrows():
-            cx, cy = row['center_x'], row['center_y']
-            
-            # 将微米转回像素用于绘图
-            major_len_px = row['major_axis_um'] * scale
-            minor_len_px = row['minor_axis_um'] * scale
-            angle_deg = row['pca_angle']
-            theta = np.radians(angle_deg)
-            
-            # 计算主轴端点
-            dx_major = (major_len_px / 2) * np.cos(theta)
-            dy_major = (major_len_px / 2) * np.sin(theta)
-            major_axes_coords.append([(cx - dx_major, cy - dy_major), (cx + dx_major, cy + dy_major)])
-            
-            # 计算次轴端点
-            dx_minor = (minor_len_px / 2) * np.cos(theta + np.pi/2)
-            dy_minor = (minor_len_px / 2) * np.sin(theta + np.pi/2)
-            minor_axes_coords.append([(cx - dx_minor, cy - dy_minor), (cx + dx_minor, cy + dy_minor)])
-
-        self.parent.instance_major_axes = major_axes_coords
-        self.parent.instance_minor_axes = minor_axes_coords
+    def ensure_model_state(self):
+        if self.parent.state is None and self.parent.current_image is not None and self.parent.sam3_manager.processor is not None:
+            try:self.parent.state=self.parent.sam3_manager.processor.set_image(self.parent.current_image)
+            except Exception as error:
+                QMessageBox.warning(self.parent,'EpiVision',str(error));return False
+        return self.parent.state is not None
     
     def update_comprehensive_phenotype_display(self):
         if not self.comprehensive_report:
@@ -1554,7 +1587,8 @@ class SegmentationManager:
             self.parent.update_display()
     
     def show_result_selection_dialog(self):
-        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel
+        from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout
+        from ui.localized_widgets import QDialog, QPushButton, QLabel
         dialog = QDialog(self.parent)
         dialog.setWindowTitle("Select Results to Display")
         dialog.setFixedSize(400, 200)
@@ -1705,6 +1739,8 @@ class SegmentationManager:
     
     def generate_batch_comprehensive_report(self, all_results):
         try:
+            if hasattr(self.parent,'review_manager'):
+                self.parent.review_manager.prepare_batch();all_results=self.batch_multi_results
             self.batch_comprehensive_reports = []
             for image_idx, image_results in enumerate(all_results):
                 if not image_results: continue
@@ -1732,6 +1768,10 @@ class SegmentationManager:
             print(f"Error generating batch comprehensive report: {e}")
     
     def on_export_batch_comprehensive_data(self):
+        if hasattr(self.parent,'review_manager'):
+            try:self.parent.review_manager.prepare_batch()
+            except (ValueError,OSError) as error:
+                QMessageBox.warning(self.parent,'Batch Export',str(error));return
         if not hasattr(self, 'batch_multi_results') or not self.batch_multi_results:
             QMessageBox.warning(self.parent, "Warning", "No batch comprehensive data to export")
             return
@@ -1773,6 +1813,14 @@ class SegmentationManager:
     
     def reset_segmentation_results(self):
         """重置分割结果"""
+        # Drop detached previews/raw copies when the active dataset is reset.
+        cleanup = getattr(self.parent, 'cleanup_manager', None)
+        if cleanup:
+            for dialog in list(cleanup.dialogs):
+                dialog.close()
+        for key in list(vars(self.parent)):
+            if key.startswith('_mask_cleanup'):
+                delattr(self.parent, key)
         self.parent.segmentation_masks = []
         self.parent.segmentation_scores = []
         self.parent.instance_areas_um2 = []
@@ -1816,7 +1864,7 @@ class SegmentationManager:
         
         # 检查是否已加载模型
         if self.parent.sam3_manager.processor is None:
-            QMessageBox.warning(self.parent, "Warning", "Please load SAM3 model first")
+            QMessageBox.warning(self.parent, "Warning", "Please load EpiVision model first")
             return
         
         # 确认处理
@@ -1867,7 +1915,8 @@ class SegmentationManager:
         # 3. 直接调用 fov_manager 的合并逻辑
         try:
             # 调用核心合并函数
-            fov_manager.merge_tile_multi_results_with_edge_healing()
+            if fov_manager.merge_tile_multi_results_with_edge_healing() is None:
+                return
             
             manager_results = fov_manager.merged_multi_results
             if not manager_results:
@@ -2045,7 +2094,8 @@ class SegmentationManager:
             QMessageBox.warning(self.parent, "Warning", "No FOV results available")
             return
         
-        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel
+        from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout
+        from ui.localized_widgets import QDialog, QPushButton, QLabel
         
         dialog = QDialog(self.parent)
         dialog.setWindowTitle("Select FOV Results to Display")
