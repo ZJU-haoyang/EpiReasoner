@@ -1,0 +1,35 @@
+{
+  "sample": "example/20250119-21-20-40+cpout_patch_r0_c0.png",
+  "sample_sha256": "432414350a43d03c34313106546fb99bbbb342ca2a75a32604081af660aab9da",
+  "weights": "model/EpiVision/EpiVision.pt",
+  "calibration_px_per_um": 1.0,
+  "calibration_note": "Software default for illustration only; sample has no verified calibration.",
+  "threshold": 0.5,
+  "capture": "Real PyQt5 widgets rendered offscreen with explicit installed fonts.",
+  "ground_truth": "None supplied. Validation screenshot shows controls only; no accuracy scores.",
+  "raw_instances": {
+    "stoma": 25,
+    "pavement-cell": 63,
+    "area": 11
+  },
+  "geometry_target": {
+    "category": "pavement-cell",
+    "instance_id": 33
+  },
+  "geometry_views": 20,
+  "spatial_views": 13,
+  "warnings": [],
+  "fov": {
+    "source": "example/20250119-21-23-39+cpout.png",
+    "tile_px": [
+      512,
+      512
+    ],
+    "overlap": [
+      0.2,
+      0.2
+    ],
+    "tiles": 70,
+    "stage": "preview only"
+  }
+}
