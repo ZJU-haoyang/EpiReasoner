@@ -1,0 +1,49 @@
+# Core dependencies for EpiReasoner
+torch==2.7.0
+torchvision==0.22.0
+torchaudio==2.7.0
+transformers==4.57.3
+accelerate==1.12.0
+peft==0.18.0
+datasets==4.4.1
+huggingface-hub==0.36.0
+safetensors==0.7.0
+
+# SAM3 and vision
+sam3==0.1.0
+opencv-python==4.11.0.86
+pillow==12.0.0
+scikit-image==0.25.2
+scipy==1.16.3
+numpy==1.26.0
+matplotlib==3.10.8
+shapely==2.1.2
+pycocotools==2.0.10
+
+# LLM and inference
+bitsandbytes==0.49.0
+tokenizers==0.22.1
+tqdm==4.67.1
+einops==0.8.1
+
+# Data processing
+pandas==2.3.3
+openpyxl==3.1.5
+pyarrow==22.0.0
+
+# Utilities
+PyQt5>=5.15.9,<6
+networkx>=3.2,<4
+scikit-learn>=1.3,<2
+psutil>=5.9,<8
+pyyaml==6.0.3
+requests==2.32.5
+joblib==1.5.3
+packaging==25.0
+filelock==3.20.0
+
+# Visualization (optional but recommended)
+ipykernel==7.1.0
+ipywidgets==8.1.8
+jupyter==1.1.1
+notebook==7.5.0
